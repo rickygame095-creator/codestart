@@ -807,6 +807,14 @@ textarea.mono{font:.85rem/1.4 var(--mono)}
     const snapOf = (rows) => ({ docs: rows.map((r) => ({ id: r.id, data: () => rowDoc(r) })) });
     const bad = () => Promise.reject(Object.assign(new Error("unsupported"), { code: "unsupported" }));
     const doc = (path) => {
+      const pm = /^data\/users\/([^\/]+)\/progress$/.exec(path);
+      if (pm) {
+        const authH = async () => { const x = await authSession(); if (!x || x.uid !== pm[1]) throw Object.assign(new Error("auth"), { code: "unauthenticated" }); return { x, h: Object.assign({}, hd, { Authorization: "Bearer " + x.access_token }) }; };
+        return {
+          get: async () => { const a = await authH(); const r = await fetch(base + "/cs_progress?select=d&user_id=eq." + encodeURIComponent(a.x.uid), { headers: a.h }); if (!r.ok) throw err(r); const rows = await r.json(); return rows.length ? { exists: true, data: () => Object.assign({}, rows[0].d) } : { exists: false, data: () => undefined }; },
+          set: async (d) => { const a = await authH(); const r = await fetch(base + "/cs_progress?on_conflict=user_id", { method: "POST", headers: Object.assign({}, a.h, { Prefer: "resolution=merge-duplicates,return=minimal" }), body: JSON.stringify({ user_id: a.x.uid, d, upd: Math.max(0, Math.floor(Number(d.upd) || 0)) }) }); if (!r.ok) throw err(r); },
+        };
+      }
       const m = /^arena\/([^\/]+)$/.exec(path);
       if (!m) return { get: bad, set: bad };
       return {
@@ -830,7 +838,47 @@ textarea.mono{font:.85rem/1.4 var(--mono)}
       };
       return api;
     };
-    return { db: { doc, collection }, id, canW: null, noCloud: true };
+    const ses = readSession();
+    return { db: { doc, collection }, id, canW: null, cloudId: ses ? ses.uid : null, noCloud: !ses };
+  }
+
+  // ---------------------------------------------------------------- вход через Google (только на сайте вне Claude)
+  const AUTH_KEY = "codestart.auth";
+  const sbBase = () => CS_BACKEND.url.replace(/\/+$/, "");
+  const webAuthOn = () => !!(CS_BACKEND.url && CS_BACKEND.key) && !(window.claude && claude.use) && /^https?:$/.test(location.protocol);
+  function readSession() { try { const x = JSON.parse(localStorage.getItem(AUTH_KEY) || "null"); return x && typeof x.access_token === "string" && typeof x.refresh_token === "string" && x.uid ? x : null; } catch (e) { return null; } }
+  function writeSession(x) { try { if (x) localStorage.setItem(AUTH_KEY, JSON.stringify(x)); else localStorage.removeItem(AUTH_KEY); } catch (e) { /* ignore */ } }
+  function jwtInfo(tok) {
+    try { let b = String(tok).split(".")[1].replace(/-/g, "+").replace(/_/g, "/"); while (b.length % 4) b += "="; return JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(b), (c) => c.charCodeAt(0)))); } catch (e) { return null; }
+  }
+  function takeAuthHash() {
+    if (!webAuthOn()) return null;
+    const hs = location.hash.replace(/^#/, ""); if (!/(^|&)(access_token|error)=/.test(hs)) return null;
+    const q = new URLSearchParams(hs);
+    try { history.replaceState(null, "", location.pathname + location.search); } catch (e) { /* ignore */ }
+    if (q.get("error")) return { ok: false };
+    const at = q.get("access_token"), rt = q.get("refresh_token"), info = jwtInfo(at);
+    if (!at || !rt || !info || !info.sub || !info.exp) return { ok: false };
+    writeSession({ access_token: at, refresh_token: rt, exp: info.exp * 1000, uid: info.sub, email: String(info.email || "").slice(0, 120) });
+    return { ok: true };
+  }
+  async function authSession() {
+    let x = readSession(); if (!x) return null;
+    if (x.exp - Date.now() < 60000) {
+      try {
+        const r = await fetch(sbBase() + "/auth/v1/token?grant_type=refresh_token", { method: "POST", headers: { apikey: CS_BACKEND.key, "Content-Type": "application/json" }, body: JSON.stringify({ refresh_token: x.refresh_token }) });
+        if (!r.ok) { if (r.status === 400 || r.status === 401 || r.status === 403) writeSession(null); return null; }
+        const j = await r.json(), info = jwtInfo(j.access_token); if (!info || !info.sub || info.sub !== x.uid) { writeSession(null); return null; }
+        x = { access_token: j.access_token, refresh_token: j.refresh_token || x.refresh_token, exp: info.exp * 1000, uid: x.uid, email: x.email }; writeSession(x);
+      } catch (e) { return null; }
+    }
+    return x;
+  }
+  function loginGoogle() { location.href = sbBase() + "/auth/v1/authorize?provider=google&redirect_to=" + encodeURIComponent(location.origin + location.pathname); }
+  async function logoutWeb() {
+    const x = readSession(); writeSession(null);
+    if (x) { try { await fetch(sbBase() + "/auth/v1/logout", { method: "POST", headers: { apikey: CS_BACKEND.key, Authorization: "Bearer " + x.access_token } }); } catch (e) { /* ignore */ } }
+    A.ctxP = null; cloudNewer = false; if (S) { S.sync = false; save(); }
   }
 
   function getCtx() {
@@ -1214,7 +1262,7 @@ textarea.mono{font:.85rem/1.4 var(--mono)}
   function schedulePush() { if (!S || !S.sync) return; clearTimeout(pushT); pushT = setTimeout(() => cloudPush(true), 4000); }
   async function cloudDoc() {
     const ctx = await getCtx(); if (!ctx || ctx.noCloud) return { ctx: null };
-    return { ctx, ref: ctx.db.doc("data/users/" + ctx.id + "/progress") };
+    return { ctx, ref: ctx.db.doc("data/users/" + (ctx.cloudId || ctx.id) + "/progress") };
   }
   async function cloudStatus() {
     const c = await cloudDoc(); if (!c.ctx) return { ok: false, reason: "unavailable" };
@@ -1298,7 +1346,7 @@ textarea.mono{font:.85rem/1.4 var(--mono)}
     const cl = h("div", { class: "card", id: "cloudCard" }, h("h3", { style: "margin-bottom:6px" }, t("cl_h")), h("p", { class: "muted small" }, t("cl_p")));
     const c = v.cloud || { state: "loading" };
     if (c.state === "loading") cl.append(h("p", { class: "muted" }, t("cl_loading")));
-    else if (c.state === "off") cl.append(h("div", { class: "note warn", id: "cloudOff" }, t("cl_off")));
+    else if (c.state === "off") cl.append(h("div", { class: "note warn", id: "cloudOff" }, t(webAuthOn() && !readSession() ? "cl_login" : "cl_off")));
     else {
       cl.append(h("p", { class: "small", id: "cloudInfo" }, c.exists ? t("cl_have", { at: fmtTime(c.upd) }) : t("cl_none")),
         c.canW === false ? h("div", { class: "note warn" }, t("cl_ro")) : null);
@@ -1316,6 +1364,13 @@ textarea.mono{font:.85rem/1.4 var(--mono)}
         if (box.checked) { const st = await cloudStatus(); if (st.ok && st.exists && st.upd > S.upd + 1000) { box.checked = false; return dataMsg("warn", "cl_conflict"); } S.sync = true; S.cloud_at = st.ok && st.exists ? st.upd : 0; save(); cloudPush(false); }
         else { S.sync = false; save(); } });
       if (c.canW !== false) cl.append(tg);
+    }
+    if (webAuthOn()) {
+      const ses = readSession();
+      const ac = h("div", { class: "card", id: "authCard" }, h("h3", { style: "margin-bottom:6px" }, t("auth_h")), h("p", { class: "muted small" }, t("auth_p")));
+      if (ses) ac.append(h("p", { class: "small", id: "authWho" }, t("auth_in", { e: ses.email || "Google" })), h("button", { class: "btn", id: "authOut", onclick: async () => { await logoutWeb(); view.cloud = { state: "loading" }; render(); refreshCloud(); } }, t("auth_out")));
+      else ac.append(h("button", { class: "btn primary", id: "authIn", onclick: loginGoogle }, t("auth_login")));
+      el.append(ac);
     }
     el.append(cl);
 
@@ -1519,7 +1574,8 @@ textarea.mono{font:.85rem/1.4 var(--mono)}
   }
 
   const WEB2 = {
-    ru: { proj_btn: "Мини-проекты", proj_h: "Мини-проекты", proj_p: "Соберите настоящую программу по шагам: каждый шаг это одна строка кода.", proj_start: "Начать", proj_cont: "Продолжить", proj_again: "Пройти ещё раз", proj_locked: "Откроется после урока «{l}»", proj_code: "Ваша программа", proj_empty: "(пока пусто)", proj_out: "Результат запуска", proj_step: "Шаг {i} из {n}", proj_ind: "строка внутри блока (отступ добавится сам)", proj_check: "Проверить", proj_no1: "Пока не то. Проверьте скобки, кавычки и имена переменных.", proj_no2: "Всё ещё не то. Можно посмотреть решение, но тогда бонус за самостоятельность не начислится.", proj_show: "Показать решение", proj_sol: "Решение:", proj_done: "Проект готов! +{x} XP (и +20 XP, если без подсказок).", proj_toast: "Проект завершён: {n}",
+    ru: { auth_h: "Вход через Google", auth_p: "Войдите, чтобы прогресс сохранялся в вашем аккаунте и был доступен на всех устройствах. Приложение получает только ваш адрес почты и никаких паролей не хранит.", auth_login: "Войти через Google", auth_out: "Выйти", auth_in: "Вы вошли как {e}", auth_ok: "Вы вошли в аккаунт", auth_err: "Не удалось войти. Попробуйте ещё раз.", cl_login: "Облако доступно после входа через Google (карточка выше).",
+      proj_btn: "Мини-проекты", proj_h: "Мини-проекты", proj_p: "Соберите настоящую программу по шагам: каждый шаг это одна строка кода.", proj_start: "Начать", proj_cont: "Продолжить", proj_again: "Пройти ещё раз", proj_locked: "Откроется после урока «{l}»", proj_code: "Ваша программа", proj_empty: "(пока пусто)", proj_out: "Результат запуска", proj_step: "Шаг {i} из {n}", proj_ind: "строка внутри блока (отступ добавится сам)", proj_check: "Проверить", proj_no1: "Пока не то. Проверьте скобки, кавычки и имена переменных.", proj_no2: "Всё ещё не то. Можно посмотреть решение, но тогда бонус за самостоятельность не начислится.", proj_show: "Показать решение", proj_sol: "Решение:", proj_done: "Проект готов! +{x} XP (и +20 XP, если без подсказок).", proj_toast: "Проект завершён: {n}",
       profile_btn: "Профиль и достижения", ach_new: "Достижение: {n}", ach_when: "Получено {d}", quest_done: "Задание дня выполнено: {n}. +{x} XP", quest_bonus: "Все задания дня выполнены! Бонус +{x} XP",
       quests_h: "Задания дня", quests_p: "Три задания каждый день, за каждое +{x} XP. Все три дают ещё +{b} XP.", quests_bonus: "За все три: +{b} XP", quests_bonus_done: "Все задания выполнены, бонус +{b} XP получен",
       q_tasks: "Решите {n} заданий", q_perfect: "Решите {n} заданий с первой попытки", q_fast: "Решите {n} задания с первой попытки быстрее 10 секунд", q_arena: "Сыграйте один бой на арене", q_lesson: "Пройдите новый урок",
@@ -1559,7 +1615,8 @@ textarea.mono{font:.85rem/1.4 var(--mono)}
       arena_res: "Результат: {s} очков, верно {c} из {n}.", arena_delta: "Рейтинг {d}, теперь {r} ({l}).", arena_saving: "Сохраняем результат…",
       arena_free_note: "Это тренировка: очки и рейтинг не менялись.", arena_already: "Сегодняшний результат уже засчитан.", arena_save_err: "Результат сохранить не удалось.",
       lg_bronze: "Бронза", lg_silver: "Серебро", lg_gold: "Золото", lg_platinum: "Платина", lg_diamond: "Алмаз" },
-    en: { proj_btn: "Mini-projects", proj_h: "Mini-projects", proj_p: "Build a real program step by step: each step is one line of code.", proj_start: "Start", proj_cont: "Continue", proj_again: "Do it again", proj_locked: "Unlocks after the lesson \"{l}\"", proj_code: "Your program", proj_empty: "(empty so far)", proj_out: "Program output", proj_step: "Step {i} of {n}", proj_ind: "a line inside the block (indent is added for you)", proj_check: "Check", proj_no1: "Not yet. Check brackets, quotes and variable names.", proj_no2: "Still not right. You can see the solution, but the no-help bonus will be lost.", proj_show: "Show solution", proj_sol: "Solution:", proj_done: "Project complete! +{x} XP (and +20 XP if no help).", proj_toast: "Project finished: {n}",
+    en: { auth_h: "Sign in with Google", auth_p: "Sign in to keep your progress in your account on all devices. The app only receives your email address and stores no passwords.", auth_login: "Sign in with Google", auth_out: "Sign out", auth_in: "Signed in as {e}", auth_ok: "You are signed in", auth_err: "Could not sign in. Please try again.", cl_login: "The cloud is available after signing in with Google (card above).",
+      proj_btn: "Mini-projects", proj_h: "Mini-projects", proj_p: "Build a real program step by step: each step is one line of code.", proj_start: "Start", proj_cont: "Continue", proj_again: "Do it again", proj_locked: "Unlocks after the lesson \"{l}\"", proj_code: "Your program", proj_empty: "(empty so far)", proj_out: "Program output", proj_step: "Step {i} of {n}", proj_ind: "a line inside the block (indent is added for you)", proj_check: "Check", proj_no1: "Not yet. Check brackets, quotes and variable names.", proj_no2: "Still not right. You can see the solution, but the no-help bonus will be lost.", proj_show: "Show solution", proj_sol: "Solution:", proj_done: "Project complete! +{x} XP (and +20 XP if no help).", proj_toast: "Project finished: {n}",
       profile_btn: "Profile and achievements", ach_new: "Achievement: {n}", ach_when: "Earned {d}", quest_done: "Daily quest complete: {n}. +{x} XP", quest_bonus: "All daily quests complete! Bonus +{x} XP",
       quests_h: "Daily quests", quests_p: "Three quests every day, +{x} XP each. All three give another +{b} XP.", quests_bonus: "For all three: +{b} XP", quests_bonus_done: "All quests complete, +{b} XP bonus earned",
       q_tasks: "Solve {n} tasks", q_perfect: "Solve {n} tasks on the first try", q_fast: "Solve {n} tasks on the first try in under 10 seconds", q_arena: "Play one arena fight", q_lesson: "Finish a new lesson",
@@ -1604,6 +1661,7 @@ textarea.mono{font:.85rem/1.4 var(--mono)}
   // ---------------------------------------------------------------- запуск
   (window.__CS_DATA ? Promise.resolve(window.__CS_DATA) : fetch("data.json").then((r) => { if (!r.ok) throw new Error(r.status); return r.json(); })).then((data) => {
     D = data;
+    const authRes = takeAuthHash();
     D._byId = {}; D._byRef = {};
     for (const l of D.lessons) { D._byId[l.id] = l; for (const tk of l.tasks) D._byRef[tk.ref] = tk; }
     S = load();
@@ -1614,6 +1672,7 @@ textarea.mono{font:.85rem/1.4 var(--mono)}
     if (S.sync) cloudCheck();
     window.__cs = { get S() { return S; }, get D() { return D; }, go, render, gate, goalStatus, dueTopics, examAvailable, beginExam, submitExam, fresh, trainingTasks, completeLesson, finishExtra, taskSolved, taskFailed, addXp, rollover, streakPct, tierInfo, awkClass, rollClass, arenaSet, arenaBracket, weekId, arenaScore, ratingDelta, league, arenaSubmit, arenaLoad, get A() { return A; }, mastery, weakTopics, logHistory, searchResults, startPlacement, finishPlacement, placementAvailable, startWeak, evt, save, PROJECTS, ensureQuests, checkAch, ACH, sanitizeState, exportText, makeBackup, readBackups, applyState, parseImport, cloudPush, cloudPull, cloudPayload, cloudStatus, autoBackup };
     render();
+    if (authRes) { toast(t(authRes.ok ? "auth_ok" : "auth_err")); if (authRes.ok) { view = { name: "data", cloud: { state: "loading" }, msg: null, preview: null, importText: "", confirm: null }; render(); refreshCloud(); } }
   }).catch((e) => { $app.replaceChildren(h("p", { class: "note bad" }, "Не удалось загрузить курс / Could not load the course: " + e.message)); });
 })();
 </script>
